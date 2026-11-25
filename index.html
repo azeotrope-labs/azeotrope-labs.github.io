@@ -161,6 +161,17 @@
     .p-trend .pb, .p-col .pb { height: auto; }
     .p-txy .pb { height: auto; min-height: 440px; }
   }
+  /* Desktop: the whole screen fits the browser window (no page scroll). Rows flex with the viewport height;
+     panels clip their own overflow. Small/short screens keep the natural scrolling layout. */
+  @media (min-width: 1100px) and (min-height: 620px) {
+    html, body { height: 100%; overflow: hidden; }
+    .scr { height: calc(100dvh - 32px); grid-template-rows: auto minmax(0, 34fr) minmax(0, 40fr) minmax(0, 26fr) auto; }
+    .scr > * { min-height: 0; overflow: hidden; }
+    .p-txy .pb { min-height: 0; }
+    .p .pb { flex: 1 1 auto; min-height: 0; }
+    .p > .ph { flex: 0 0 auto; }
+    .p > :not(.ph) { flex-shrink: 1; min-height: 0; overflow: hidden; }
+  }
 </style>
 </head>
 <body>
