@@ -1,0 +1,835 @@
+<!doctype html>
+<!--
+  Azeotrope Labs: azeotrope-labs.github.io  (DWG AZL-TS-001, rev B)
+
+  One HTML file plus self-hosted IBM Plex fonts in fonts/. No build step, no third-party requests.
+  Laid out like an operator screen / drawing sheet. Five panels, all drawn from computation, none from pictures:
+
+    A1  TREND   strip chart of TI-101 ... TI-108, scrolling in real time (sim time x90).
+    A3  COLUMN  P&ID-style schematic of a 6-tray batch column; tray temperatures, the vapour front
+                climbing tray by tray at start-up and the hot front climbing again as the pot depletes.
+    B1  TXY     ethanol-water at 101.325 kPa: 15 published experimental points as discrete markers,
+                a Wilson curve fitted to them, the live stage states and the head tie-line.
+    B2  READOUT instrument values, updated at 1 Hz (instrument cadence), not per frame.
+    C2  EVENTS  sequence-of-events log with UTC timestamps.
+
+  The simulation (section "Batch column" in the script) is deliberately small:
+  constant molar overflow, ideal vapour, Wilson liquid, Murphree tray efficiency, explicit Euler.
+  Its panels carry the "Simulated" mark, driven by the single CONCEPT_MARKS const (Charter rule 3).
+  The experimental points are real data and are labelled as such; the model curve is labelled as a fit.
+
+  Motion: one requestAnimationFrame loop, canvases redrawn at most 30 times a second and only when on
+  screen; DOM text at 1 Hz. prefers-reduced-motion: the loop never starts, one frozen state is drawn.
+  See ../README.md for the change log and parameters.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Azeotrope Labs</title>
+<meta name="description" content="Azeotrope Labs. x = y. Building.">
+<meta name="theme-color" content="#0E1012">
+<meta name="color-scheme" content="dark">
+<!-- Favicon: the brand favicon, inlined. -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='6' fill='%230E1012'/%3E%3Crect x='6' y='6' width='36' height='36' fill='none' stroke='%23F1F0EB' stroke-width='2.25'/%3E%3Cpath d='M6 20Q16 23 27 33Q34 20 42 15M6 20Q11 32 27 33Q39 31 42 15' fill='none' stroke='%23F1F0EB' stroke-width='3'/%3E%3Ccircle cx='27' cy='33' r='4' fill='%23F0643A'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="fonts/fonts.css">
+<style>
+  /* ---- Tokens: brand dark palette (brand-guide.md section 3) -------------
+     --line is the one derived neutral: a panel border one step brighter than
+     --rule (#23272B), which disappears on a dark screen at 1 px. */
+  :root {
+    --bg: #0E1012;        /* dark */
+    --ink: #F1F0EB;       /* paper, used as warm off-white ink on dark */
+    --dim: #8E949A;       /* graphite-d, 6.2:1 on dark */
+    --rule: #23272B;      /* grid hairlines, never text */
+    --line: #33383E;      /* panel borders */
+    --signal: #F0643A;    /* signal-d: azeotrope point and alarms only */
+    --mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { -webkit-text-size-adjust: 100%; background: var(--bg); }
+  body { background: var(--bg); color: var(--ink); font: 400 12px/1.4 var(--mono);
+         font-variant-numeric: tabular-nums; }
+
+  /* ---- Screen grid. Panels separated by 1 px gaps showing --line. -------- */
+  .scr {
+    display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line);
+    margin: 16px; max-width: 1600px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "hd" "trend" "col" "read" "txy" "log" "ft";
+  }
+  @media (min-width: 1600px) { .scr { margin: 16px auto; } }
+  .scr > * { background: var(--bg); min-width: 0; }
+  .p { display: flex; flex-direction: column; }
+  .p-trend { grid-area: trend; } .p-col { grid-area: col; } .p-txy { grid-area: txy; }
+  .p-read { grid-area: read; } .p-log { grid-area: log; }
+
+  /* Panel title row: zone, title, then right-aligned conditions. */
+  .ph { display: flex; gap: 12px; align-items: baseline; padding: 6px 10px; border-bottom: 1px solid var(--rule);
+        font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--dim);
+        white-space: nowrap; overflow: hidden; }
+  .ph b { font-weight: 500; color: var(--ink); }
+  .ph .nc { text-transform: none; letter-spacing: .02em; }   /* chemical names keep their case */
+  .ph .z { color: var(--dim); border: 1px solid var(--line); padding: 0 4px; letter-spacing: 0; }
+  .ph .r { margin-left: auto; overflow: hidden; text-overflow: ellipsis; }
+  .sim { border: 1px solid var(--dim); padding: 0 4px; color: var(--dim); }
+  .pb { position: relative; flex: 1 0 auto; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .p-trend .pb { height: 260px; }
+  .p-col .pb { height: 420px; }
+  .p-txy .pb { aspect-ratio: 1 / 0.95; }
+
+  /* ---- Header: lockup + title-block style fields ------------------------- */
+  header { grid-area: hd; display: flex; flex-wrap: wrap; align-items: stretch; }
+  header > * { padding: 10px 12px; border-right: 1px solid var(--rule); display: flex; align-items: center; }
+  header svg { height: 30px; width: auto; display: block; color: var(--ink); }
+  .f { flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; }
+  .f i { font-style: normal; font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
+  .f span { font-size: 12px; }
+  .st span { font-weight: 500; letter-spacing: .08em; }
+  #h-step { min-width: 7ch; }
+  #h-alm.on { color: var(--signal); }
+  .clock { margin-left: auto; border-right: 0; border-left: 1px solid var(--rule); }
+
+  /* ---- Readout table ------------------------------------------------------ */
+  table { border-collapse: collapse; width: 100%; }
+  .p-read td, .p-read th { padding: 3px 10px; border-bottom: 1px solid var(--rule); text-align: left;
+                           white-space: nowrap; font-weight: 400; }
+  .p-read th { font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
+  .p-read .v { text-align: right; color: var(--ink); }
+  .p-read .u, .p-read .d { color: var(--dim); }
+  .p-read .d { font-size: 10.5px; letter-spacing: .04em; }
+  .p-read tr.al .v, .p-read tr.al .s { color: var(--signal); }
+  .p-read .s { font-size: 10px; letter-spacing: .08em; color: var(--dim); }
+
+  /* ---- Event log ---------------------------------------------------------- */
+  .log { list-style: none; padding: 6px 10px; font-size: 11px; line-height: 18px; color: var(--dim); }
+  .log li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .log li b { font-weight: 400; color: var(--ink); }
+  .log li.al b { color: var(--signal); }
+  .log li:first-child b { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--dim); }
+
+  /* ---- Footer: notes + revision block + title block ---------------------- */
+  footer { grid-area: ft; display: flex; flex-direction: column; }
+  .notes { padding: 10px; font-size: 10.5px; line-height: 1.55; color: var(--dim); flex: 1; }
+  .notes p { padding-left: 4.5em; text-indent: -4.5em; }
+  .notes p + p { margin-top: 4px; }
+  .notes b { font-weight: 500; color: var(--ink); letter-spacing: .08em; }
+  .tbk { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--rule); }
+  .tbk table { font-size: 10.5px; }
+  .tbk td, .tbk th { padding: 3px 8px; border: 1px solid var(--rule); text-align: left; font-weight: 400; white-space: nowrap; }
+  .tbk th { color: var(--dim); font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase; }
+  .tbk tr > *:first-child { border-left: 0; }
+  .redact { display: inline-block; width: 9ch; height: .85em; vertical-align: -1px; background: var(--ink); }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+  /* ---- Narrow phones: drop the description column, wrap header ---------- */
+  @media (max-width: 559px) {
+    .scr { margin: 8px 16px 16px; }
+    .p-read .d { display: none; }
+    header > * { padding: 8px 10px; }
+    .hide-s { display: none; }
+    .clock { margin-left: 0; border-left: 0; flex-basis: 100%; border-top: 1px solid var(--rule); flex-direction: row; gap: 8px; align-items: baseline; justify-content: flex-start; }
+    .tbk { grid-template-columns: 1fr; }
+    .tbk table + table tr:first-child > * { border-top: 0; }
+    .tbk td { white-space: normal; }
+    .tbk td:nth-child(2) { white-space: nowrap; }   /* keep ISO dates on one line */
+    .ph .r { display: none; }
+  }
+
+  /* ---- Tablet: two columns ----------------------------------------------- */
+  @media (min-width: 720px) {
+    .scr { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+           grid-template-areas: "hd hd" "trend trend" "txy col" "read log" "ft ft"; }
+    .p-trend .pb { height: 300px; }
+    .p-txy .pb { height: 420px; aspect-ratio: auto; }
+    footer { flex-direction: row; }
+    .tbk { border-top: 0; border-left: 1px solid var(--rule); grid-template-columns: auto auto; align-self: stretch; }
+    .tbk table tr:first-child > * { border-top: 0; }
+    .tbk table tr:last-child > * { border-bottom: 0; }
+  }
+
+  /* ---- Desktop: asymmetric operator screen -------------------------------
+       trend (wide)            | column (tall)
+       Txy        | readout    |
+                  | events     |                                           */
+  @media (min-width: 1100px) {
+    .scr { grid-template-columns: 520px minmax(0, 1fr) 290px;
+           grid-template-rows: auto 300px auto 1fr auto;
+           grid-template-areas: "hd hd hd" "trend trend col" "txy read col" "txy log col" "ft ft ft"; }
+    .p-trend .pb, .p-col .pb { height: auto; }
+    .p-txy .pb { height: auto; min-height: 440px; }
+  }
+</style>
+</head>
+<body>
+<main class="scr">
+
+  <header>
+    <!-- Lockup: mono lockup in currentColor, azeotrope point in the accent. Stroke lettering, no font. -->
+    <div><svg viewBox="0 0 173.32 48" role="img" aria-label="Azeotrope Labs">
+      <rect x="6" y="6" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <path d="M15 42V39.5M24 42V39.5M33 42V39.5" stroke="currentColor" stroke-width="1.2"/>
+      <clipPath id="az-plot"><rect x="6" y="6" width="36" height="36"/></clipPath>
+      <path d="M6 20Q16 23 27 33Q34 20 42 15M6 20Q11 32 27 33Q39 31 42 15" fill="none" stroke="currentColor" stroke-width="2" clip-path="url(#az-plot)"/>
+      <path d="M10.27 26.5H18.91" stroke="currentColor" stroke-width="1.2"/>
+      <circle cx="10.27" cy="26.5" r="1.7" fill="currentColor"/>
+      <circle cx="18.91" cy="26.5" r="1.7" fill="currentColor"/>
+      <circle cx="27" cy="33" r="2.7" style="fill:var(--signal)"/>
+      <g transform="translate(64 9) scale(1.4)" fill="none" stroke="currentColor" stroke-width="1.429" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M0 10L3 0L6 10M1.05 6.5H4.95"/>
+        <path transform="translate(8.6 0)" d="M0 0H6L0 10H6"/>
+        <path transform="translate(17.2 0)" d="M5.5 0H0V10H5.5M0 5H4.5"/>
+        <path transform="translate(25.3 0)" d="M3 0A3 3 0 0 1 6 3V7A3 3 0 0 1 0 7V3A3 3 0 0 1 3 0Z"/>
+        <path transform="translate(33.9 0)" d="M0 0H6M3 0V10"/>
+        <path transform="translate(42.5 0)" d="M0 10V0H3.25A2.75 2.75 0 0 1 3.25 5.5H0M3.25 5.5L6 10"/>
+        <path transform="translate(51.1 0)" d="M3 0A3 3 0 0 1 6 3V7A3 3 0 0 1 0 7V3A3 3 0 0 1 3 0Z"/>
+        <path transform="translate(59.7 0)" d="M0 10V0H3.25A2.75 2.75 0 0 1 3.25 5.5H0"/>
+        <path transform="translate(68.3 0)" d="M5.5 0H0V10H5.5M0 5H4.5"/>
+      </g>
+      <g transform="translate(64 31) scale(0.8)" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" opacity=".7">
+        <path d="M0 0V10H5.5"/>
+        <path transform="translate(8.7 0)" d="M0 10L3 0L6 10M1.05 6.5H4.95"/>
+        <path transform="translate(17.9 0)" d="M3.25 5H0V0H3.25A2.5 2.5 0 0 1 3.25 5H3.5A2.5 2.5 0 0 1 3.5 10H0V5"/>
+        <path transform="translate(27.1 0)" d="M6 2.5A3 2.5 0 0 0 0 2.5A3 2.5 0 0 0 3 5A3 2.5 0 0 1 6 7.5A3 2.5 0 0 1 0 7.5"/>
+      </g>
+      <path d="M64 27H167.32" stroke="currentColor" stroke-width=".75" opacity=".7"/>
+    </svg></div>
+    <div class="f st"><i>Status</i><span>BUILDING</span></div>
+    <div class="f"><i>Dwg</i><span>AZL-TS-001</span></div>
+    <div class="f"><i>Rev</i><span>B</span></div>
+    <div class="f hide-s"><i>P ref</i><span>101.325 kPa</span></div>
+    <div class="f hide-s"><i>Batch</i><span id="h-batch">0001</span></div>
+    <div class="f hide-s"><i>Step</i><span id="h-step">----</span></div>
+    <div class="f hide-s"><i>Alm</i><span id="h-alm">0</span></div>
+    <div class="f clock"><i>UTC</i><span id="utc">----.--.-- --:--:--Z</span></div>
+  </header>
+
+  <section class="p p-trend" aria-labelledby="h-trend">
+    <div class="ph"><span class="z">A1</span><b id="h-trend">Trend TI-101…108</b><span class="r" id="trend-cond">K · 90 min window · sim. time ×90</span><span class="sim" hidden>Simulated</span></div>
+    <div class="pb"><canvas id="cv-trend" role="img" aria-label="Strip chart of eight simulated column temperatures against time, scrolling"></canvas></div>
+  </section>
+
+  <section class="p p-col" aria-labelledby="h-col">
+    <div class="ph"><span class="z">A3</span><b id="h-col">C-101</b><span class="r">6 trays</span><span class="sim" hidden>Simulated</span></div>
+    <div class="pb"><canvas id="cv-col" role="img" aria-label="Schematic of a six-tray batch distillation column with simulated tray temperatures"></canvas></div>
+  </section>
+
+  <section class="p p-txy" aria-labelledby="h-txy">
+    <div class="ph"><span class="z">B1</span><b id="h-txy">T–x–y <span class="nc">EtOH(1) / H₂O(2)</span></b><span class="r">101.325 kPa · exp. + Wilson fit</span></div>
+    <div class="pb"><canvas id="cv-txy" role="img" aria-label="Temperature-composition diagram for ethanol and water at 101.325 kPa: fifteen published experimental points, a fitted Wilson model curve, and the azeotrope at x = 0.894, 351.30 K"></canvas></div>
+  </section>
+
+  <section class="p p-read" aria-labelledby="h-read">
+    <div class="ph"><span class="z">B2</span><b id="h-read">Readout</b><span class="r">1 Hz</span><span class="sim" hidden>Simulated</span></div>
+    <table>
+      <thead><tr><th>Tag</th><th class="d">Service</th><th class="v">Value</th><th>Unit</th><th>St</th></tr></thead>
+      <tbody id="read"></tbody>
+    </table>
+  </section>
+
+  <section class="p p-log" aria-labelledby="h-log">
+    <div class="ph"><span class="z">C2</span><b id="h-log">Events</b><span class="r">UTC · newest first</span><span class="sim" hidden>Simulated</span></div>
+    <ol class="log" id="log"></ol>
+  </section>
+
+  <footer>
+    <div class="notes">
+      <p><b>SRC</b>&nbsp;&nbsp; VLE points: Perry's Chemical Engineers' Handbook, 7th ed., Table 13-1, ethanol–water at 101.3 kPa (15 points, x, y, T).</p>
+      <p><b>MDL</b>&nbsp;&nbsp; Modified Raoult; Antoine (DDB); Wilson Λ₁₂ = 0.196, Λ₂₁ = 0.846, least-squares fit to the points shown; model azeotrope x = 0.897. <span id="fitstat"></span></p>
+      <p id="note-sim" hidden><b>SIM</b>&nbsp;&nbsp; Simulated data. Batch column, 6 trays, CMO, charge 2.00 kmol at x = 0.100, Q = 13.7 kW, R = 3.0; main cut to x<sub>D</sub> 0.70, then slop. Time ×90.</p>
+    </div>
+    <div class="tbk">
+      <table aria-label="Revision block">
+        <tr><th>Rev</th><th>Date</th><th>Description</th></tr>
+        <tr><td>A</td><td>2026-11</td><td>First issue</td></tr>
+        <tr><td>B</td><td>2026-11-25</td><td>Redrawn: dark, exp. VLE, live trend</td></tr>
+        <tr><td>&nbsp;</td><td></td><td></td></tr>
+      </table>
+      <table aria-label="Title block">
+        <tr><th>Project</th><td><span class="redact" aria-hidden="true"></span><span class="sr">withheld</span></td></tr>
+        <tr><th>Dwg</th><td>AZL-TS-001</td></tr>
+        <tr><th>Sheet</th><td>1 / 1 · scale NTS</td></tr>
+        <tr><th>Drn</th><td>AZL</td></tr>
+      </table>
+    </div>
+  </footer>
+</main>
+
+<script>
+"use strict";
+
+/* ===== Configuration ======================================================
+ * CONCEPT_MARKS: true shows the "Simulated" tag on every panel driven by the
+ * simulation, and the SIM line in the notes (Charter rule 3). One change removes all.
+ */
+const CONCEPT_MARKS = true;
+const SPEED = 90;          // simulated seconds per real second
+const WINDOW_S = 90 * 60;  // strip-chart window, simulated seconds
+const START_S = 88 * 60;   // sim time at page load (history pre-computed): late main cut, so the
+                           // first 10-20 s show the hot front, the slop cut and the TAH-108 alarm
+const FROZEN_S = 101 * 60; // state shown when prefers-reduced-motion is set
+const T_LO = 335, T_HI = 375;   // strip-chart and gauge range, K
+
+/* ===== Experimental data ===================================================
+ * Ethanol(1)-water(2), isobaric, 101.3 kPa.
+ * Source: Perry's Chemical Engineers' Handbook, 7th ed. (McGraw-Hill, 1997), Section 13,
+ * Table 13-1 "Constant-pressure liquid-vapor equilibrium data for ethanol-water".
+ * Checked against a scan of that table: https://es.scribd.com/document/215977942/Paginas-desdeChap13
+ * Columns: x1 (liquid), y1 (vapour), T / degC. The last row is the azeotrope (x = y).
+ */
+const VLE = [
+  [0.0190, 0.1700, 95.5], [0.0721, 0.3891, 89.0], [0.0966, 0.4375, 86.7], [0.1238, 0.4704, 85.3],
+  [0.1661, 0.5089, 84.1], [0.2337, 0.5445, 82.7], [0.2608, 0.5580, 82.3], [0.3273, 0.5826, 81.5],
+  [0.3965, 0.6122, 80.7], [0.5079, 0.6564, 79.8], [0.5198, 0.6599, 79.7], [0.5732, 0.6841, 79.3],
+  [0.6763, 0.7385, 78.74], [0.7472, 0.7815, 78.41], [0.8943, 0.8943, 78.15]
+];
+
+/* ===== Thermodynamic model =================================================
+ * Modified Raoult's law: P = x1 g1 P1sat + x2 g2 P2sat, ideal vapour.
+ * Antoine, log10(P/mmHg) = A - B/(T/degC + C), Dortmund Data Bank constants:
+ *   ethanol 8.20417 / 1642.89 / 230.300 (20-93 degC); water 8.07131 / 1730.63 / 233.426 (1-100 degC).
+ * Wilson: ln g1 = -ln(x1 + L12 x2) + x2 (L12/(x1 + L12 x2) - L21/(x2 + L21 x1)),
+ *         ln g2 = -ln(x2 + L21 x1) - x1 (L12/(x1 + L12 x2) - L21/(x2 + L21 x1)).
+ * L12, L21 were fitted by us to the 15 points above (weighted least squares on T and y,
+ * weights 0.5 K and 0.01). Fit: RMS dT 0.23 K, dy 0.0073; model azeotrope x = 0.897, 351.29 K
+ * against the measured 0.894, 351.30 K.
+ * Why Wilson and not van Laar or NRTL: fitted the same way, van Laar (A12 1.697, A21 0.903) and
+ * NRTL (alpha 0.30) fit y slightly better (dy 0.0045) but put the azeotrope at x = 0.929 and
+ * 0.937. On a page whose subject is the azeotrope, its location matters more than 0.003 in y.
+ */
+const K0 = 273.15;
+const ANT_E = [8.20417, 1642.89, 230.300];
+const ANT_W = [8.07131, 1730.63, 233.426];
+const WL12 = 0.19576, WL21 = 0.84560;
+const P_MMHG = 760.0;
+const psat = (a, tc) => Math.pow(10, a[0] - a[1] / (tc + a[2]));
+
+/** Bubble point at liquid fraction x: { T in K, y }. Bisection on T, 40 halvings (~5e-11 K). */
+function bubbleExact(x) {
+  const x2 = 1 - x, a = x + WL12 * x2, b = x2 + WL21 * x, c = WL12 / a - WL21 / b;
+  const g1 = Math.exp(-Math.log(a) + x2 * c), g2 = Math.exp(-Math.log(b) - x * c);   // finite at x = 0 and 1
+  let lo = 50, hi = 110, t = 0;
+  for (let i = 0; i < 40; i++) {
+    t = (lo + hi) / 2;
+    if (x * g1 * psat(ANT_E, t) + x2 * g2 * psat(ANT_W, t) > P_MMHG) hi = t; else lo = t;
+  }
+  return { T: t + K0, y: x * g1 * psat(ANT_E, t) / P_MMHG };
+}
+
+/* Lookup table on x (1001 nodes), built once (~40k pow calls, < 5 ms). The simulation
+ * and the plot both interpolate it, so they agree exactly. */
+const NT = 1000;
+const TAB_T = new Float64Array(NT + 1), TAB_Y = new Float64Array(NT + 1);
+for (let i = 0; i <= NT; i++) { const b = bubbleExact(i / NT); TAB_T[i] = b.T; TAB_Y[i] = b.y; }
+let IAZ = 0;                                   // model azeotrope = minimum of the bubble curve
+for (let i = 1; i <= NT; i++) if (TAB_T[i] < TAB_T[IAZ]) IAZ = i;
+
+function eq(x) {
+  const f = Math.min(Math.max(x, 0), 1) * NT, i = Math.min(NT - 1, Math.floor(f)), r = f - i;
+  return { T: TAB_T[i] + r * (TAB_T[i + 1] - TAB_T[i]), y: TAB_Y[i] + r * (TAB_Y[i + 1] - TAB_Y[i]) };
+}
+/** Dew temperature of vapour y (left branch, x < x_az, where y(x) is monotone). */
+function dewT(y) {
+  if (y >= TAB_Y[IAZ]) return TAB_T[IAZ];
+  let lo = 0, hi = IAZ;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (TAB_Y[m] < y) lo = m; else hi = m; }
+  const r = (y - TAB_Y[lo]) / (TAB_Y[hi] - TAB_Y[lo]);
+  return TAB_T[lo] + r * (TAB_T[hi] - TAB_T[lo]);
+}
+
+/* ===== Batch column =========================================================
+ * Still pot + 6 trays + total condenser. Constant molar overflow, constant tray liquid
+ * holdup, no vapour holdup, Murphree vapour efficiency on each tray, pot is an equilibrium stage.
+ *   tray i:  M dx_i/dt = L (x_{i+1} - x_i) + V (y_{i-1} - y_i)
+ *   pot:     d(MB xB)/dt = L x_1 - V yB,   dMB/dt = L - V = -D
+ * Phases: HEAT (pot warms at Q / (MB cp)), FRONT (vapour wets one tray per 60 s, total reflux
+ * at the highest wet tray), REFLUX (8 min total reflux), DRAW (R = 3), END (heater off, metal
+ * cools slowly), then recharge. Sensors are first-order lags (15 s heating, 1200 s cooling).
+ * Explicit Euler at h = 1 s; the fastest time constant is M / (L + V) = 45 s, so this is stable.
+ * Tags: TI-101 pot, TI-102..107 trays 1..6 (bottom up), TI-108 vapour head (dew point of y6).
+ */
+const NTRAY = 6, M_TRAY = 0.030 /* kmol */, Q_KW = 13.7, DHVAP = 41.0 /* kJ/mol */, CP = 0.0753 /* kJ/mol/K */,
+      CHARGE = 2.00 /* kmol */, X0 = 0.100, E_MV = 0.75, T_AMB = 293.15, R_DRAW = 3.0,
+      T_WET_S = 60, T_TOTAL_S = 8 * 60, TAH = 358.0, SAMPLE_S = 10,
+      X_CUT = 0.70 /* main-cut spec on xD */, LAB_S = 10 * 60 /* distillate grab sample interval */;
+const VRATE = Q_KW / DHVAP / 1000;          // kmol/s boil-up (kW / kJ mol-1 = mol/s)
+
+function newSim() {
+  return { t: 0, phase: "HEAT", MB: CHARGE, xB: X0, Tpot: T_AMB,
+           x: new Float64Array(NTRAY), y: new Float64Array(NTRAY), nw: 0, tPhase: 0,
+           R: Infinity, alarm: false, D: 0, xD: NaN, batch: 1, cut: 1, nextLab: LAB_S,
+           sens: new Float64Array(NTRAY + 2).fill(T_AMB), events: [] };
+}
+function ev(s, msg, al) { s.events.push({ t: s.t, msg, al: !!al }); if (s.events.length > 40) s.events.shift(); }
+
+const _tg = new Float64Array(NTRAY + 2);
+function targets(s) {
+  const hot = s.phase !== "END";
+  _tg[0] = s.phase === "HEAT" || s.phase === "END" ? s.Tpot : eq(s.xB).T;
+  for (let i = 0; i < NTRAY; i++) _tg[i + 1] = hot && i < s.nw ? eq(s.x[i]).T : T_AMB;
+  _tg[NTRAY + 1] = hot && s.nw === NTRAY && s.phase !== "FRONT" ? dewT(s.y[NTRAY - 1]) : T_AMB;
+}
+
+function step(s, h) {
+  s.t += h; s.tPhase += h;
+  if (s.phase === "HEAT") {
+    s.Tpot += Q_KW * h / (s.MB * 1000 * CP);
+    if (s.Tpot >= eq(s.xB).T) { s.phase = "FRONT"; s.tPhase = 0; ev(s, "TI-101 BOIL " + eq(s.xB).T.toFixed(2) + " K"); }
+  } else if (s.phase !== "END") {
+    if (s.phase === "FRONT" && s.tPhase >= T_WET_S * (s.nw + 1)) {
+      s.x[s.nw] = s.nw === 0 ? eq(s.xB).y : s.y[s.nw - 1];   // first condensate = incoming vapour
+      s.nw++;
+      ev(s, "TI-" + (101 + s.nw) + " TRAY " + s.nw + " WET");
+      if (s.nw === NTRAY) { s.phase = "REFLUX"; s.tPhase = 0; ev(s, "FV-101 SHUT, TOTAL REFLUX"); }
+    }
+    if (s.phase === "REFLUX" && s.tPhase >= T_TOTAL_S) {
+      s.phase = "DRAW"; s.tPhase = 0; s.R = R_DRAW; ev(s, "FFIC-101 R = 3.0, DRAW OPEN");
+    }
+    const V = VRATE, L = s.phase === "DRAW" ? V * s.R / (s.R + 1) : V, k = s.nw;
+    const yB = eq(s.xB).y;
+    let yp = yB;
+    for (let i = 0; i < k; i++) { s.y[i] = yp + E_MV * (eq(s.x[i]).y - yp); yp = s.y[i]; }
+    const xTop = k ? s.y[k - 1] : yB;          // total condenser: reflux composition = top vapour
+    s.xD = xTop;
+    const dx = _dx;
+    for (let i = 0; i < k; i++) {
+      const xin = i === k - 1 ? xTop : s.x[i + 1], yin = i === 0 ? yB : s.y[i - 1];
+      dx[i] = (L * (xin - s.x[i]) + V * (yin - s.y[i])) / M_TRAY;
+    }
+    const dMB = L - V, dxB = (L * (k ? s.x[0] : yB) - V * yB - s.xB * dMB) / s.MB;
+    for (let i = 0; i < k; i++) s.x[i] = Math.min(1, Math.max(0, s.x[i] + h * dx[i]));
+    s.xB = Math.max(0, s.xB + h * dxB); s.MB += h * dMB; s.D -= h * dMB;
+    s.Tpot = eq(s.xB).T;
+    if (s.phase === "DRAW") {
+      // Draw is the long flat part of a batch. A real log is not silent there: the operator pulls a
+      // distillate grab sample every 10 min (reported to 0.01, the precision of a density check) and
+      // switches the receiver from main cut to slop when xD falls below spec.
+      if (s.tPhase >= s.nextLab) { s.nextLab += LAB_S; ev(s, "LAB D SAMPLE xD " + s.xD.toFixed(2)); }
+      if (s.cut === 1 && s.xD < X_CUT) { s.cut = 2; ev(s, "CUT 2: RECEIVER TO SLOP, xD < " + X_CUT.toFixed(2)); }
+      const th = s.sens[NTRAY + 1];
+      if (!s.alarm && th > TAH) { s.alarm = true; ev(s, "TAH-108 HI " + th.toFixed(2) + " K", true); }
+      if (th > 366.0 || s.MB < 1.2) { s.phase = "END"; s.tPhase = 0; ev(s, "JI-101 HEATER OFF, BATCH END"); }
+    }
+  } else {                                     // END: cool, then recharge with a cold charge
+    s.Tpot += (T_AMB - s.Tpot) * h / 1800;
+    if (s.tPhase > 300) {
+      const keep = { events: s.events, t: s.t, sens: s.sens, batch: s.batch + 1 };
+      Object.assign(s, newSim(), keep);
+      s.sens[0] = T_AMB + 2;                   // fresh charge in the pot
+      ev(s, "RECHARGE 2.00 kmol, x = 0.100");
+    }
+  }
+  targets(s);
+  for (let i = 0; i < NTRAY + 2; i++) {        // sensor lag: fast when heating, slow when cooling
+    const tau = _tg[i] < s.sens[i] - 3 ? 1200 : 15;
+    s.sens[i] += (_tg[i] - s.sens[i]) * Math.min(1, h / tau);
+  }
+}
+const _dx = new Float64Array(NTRAY);
+
+/* ===== Recorder buffer and noise ===========================================
+ * Samples every 10 s of sim time; Gaussian-ish noise of about 0.03 K, seeded PRNG
+ * so a screenshot is repeatable. */
+let seed = 20261125;
+function rnd() { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }
+const noise = (sd) => (rnd() + rnd() + rnd() - 1.5) * sd * 2;
+const buf = [];                                // { t, v: Float32Array(8) }
+let nextSample = 0;
+function sample(s) {
+  while (s.t >= nextSample) {
+    const v = new Float32Array(NTRAY + 2);
+    for (let i = 0; i < v.length; i++) v[i] = s.sens[i] + noise(0.03);
+    buf.push({ t: nextSample, v });
+    nextSample += SAMPLE_S;
+  }
+  while (buf.length && buf[0].t < s.t - WINDOW_S - 60) buf.shift();
+}
+function advance(s, dtSim) {
+  let left = dtSim;
+  while (left > 0) { const h = Math.min(1, left); step(s, h); left -= h; sample(s); }
+}
+
+/* ===== Canvas helpers ====================================================== */
+const css = getComputedStyle(document.documentElement);
+const C = {};
+for (const k of ["bg", "ink", "dim", "rule", "line", "signal"]) C[k] = css.getPropertyValue("--" + k).trim();
+const INK = (a) => "rgba(241,240,235," + a + ")";         // --ink with alpha, for trace weights
+const FONT = '10.5px "IBM Plex Mono", ui-monospace, monospace';
+
+function surface(id) {
+  const cv = document.getElementById(id), ctx = cv.getContext("2d");
+  const o = { cv, ctx, w: 0, h: 0, vis: true };
+  o.fit = () => {
+    const r = cv.getBoundingClientRect(), dpr = Math.min(window.devicePixelRatio || 1, 2);
+    o.w = r.width; o.h = r.height;
+    cv.width = Math.round(o.w * dpr); cv.height = Math.round(o.h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  };
+  return o;
+}
+const px = (v) => Math.round(v) + 0.5;         // crisp 1 px hairlines
+const fmtK = (v) => v.toFixed(2);
+function hhmm(sec) { sec = Math.max(0, Math.floor(sec)); const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60;
+  return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0"); }
+
+/* ===== A1 trend (strip chart) ============================================== */
+const TAGS = ["TI-101", "TI-102", "TI-103", "TI-104", "TI-105", "TI-106", "TI-107", "TI-108"];
+function drawTrend(S, s) {
+  const { ctx, w, h } = S;
+  ctx.clearRect(0, 0, w, h);
+  ctx.font = FONT;
+  const gut = w < 500 ? 74 : 104;              // right gutter for tag labels
+  const f = { x: 10, y: 14, w: w - 10 - gut - 40, h: h - 14 - 26 };
+  const X = (t) => f.x + f.w - (s.t - t) / WINDOW_S * f.w;
+  const alm = s.alarm && s.phase === "DRAW";      // alarm shown while active, cleared at batch end
+  const Y = (T) => f.y + (T_HI - T) / (T_HI - T_LO) * f.h;
+
+  // Grid: 1 K minor (very faint), 5 K major; 10 min verticals that scroll with the paper.
+  ctx.lineWidth = 1; ctx.strokeStyle = C.rule; ctx.beginPath();
+  for (let T = T_LO; T <= T_HI; T += 5) { ctx.moveTo(f.x, px(Y(T))); ctx.lineTo(f.x + f.w, px(Y(T))); }
+  const t0 = Math.ceil((s.t - WINDOW_S) / 600) * 600;
+  for (let t = t0; t <= s.t; t += 600) { ctx.moveTo(px(X(t)), f.y); ctx.lineTo(px(X(t)), f.y + f.h); }
+  ctx.stroke();
+  ctx.fillStyle = C.dim; ctx.textBaseline = "middle"; ctx.textAlign = "left";
+  for (let T = T_LO; T <= T_HI; T += 5) ctx.fillText(String(T), f.x + f.w + 6, Y(T));
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  const tick = w < 500 ? 2400 : 1200;           // 40 min on phones: 20 min labels touch at 390 px
+  for (let t = Math.ceil((s.t - WINDOW_S) / tick) * tick; t <= s.t; t += tick) if (X(t) > f.x + 20) ctx.fillText("t+" + hhmm(t % (24 * 3600)), X(t), f.y + f.h + 8);
+
+  // Alarm limit TAH-108.
+  ctx.setLineDash([2, 4]); ctx.strokeStyle = alm ? C.signal : C.dim; ctx.beginPath();
+  ctx.moveTo(f.x, px(Y(TAH))); ctx.lineTo(f.x + f.w, px(Y(TAH))); ctx.stroke(); ctx.setLineDash([]);
+  // Labels are queued and drawn after the traces, each on a solid panel, so pens never cross text.
+  const later = [];
+  const tahTxt = "TAH-108 " + TAH.toFixed(1) + " K", tahW = ctx.measureText(tahTxt).width;
+  later.push([tahTxt, f.x + f.w - 8 - tahW, Y(TAH) - 15, tahW, alm ? C.signal : C.dim]);
+
+  // Event marks on the paper (scroll with it).
+  // Short labels, stacked in rows when they would collide (heat-up events come close together).
+  ctx.textBaseline = "top"; ctx.textAlign = "left";
+  const SHORT = { BOIL: "BOIL", TOTAL: "TOT. REFLUX", DRAW: "R = 3.0", END: "HTR OFF", RECHARGE: "RECHARGE", SLOP: "SLOP" };
+  const rowEnd = [-1e9, -1e9, -1e9];
+  for (const e of s.events) {
+    const m = /BOIL|TOTAL|DRAW|END|RECHARGE|SLOP/.exec(e.msg);
+    if (!m || e.t < s.t - WINDOW_S) continue;
+    const xe = px(X(e.t)), txt = SHORT[m[0]], tw = ctx.measureText(txt).width;
+    let r = 0; while (r < 2 && rowEnd[r] > xe) r++;
+    rowEnd[r] = xe + tw + 10;
+    ctx.strokeStyle = C.line; ctx.beginPath(); ctx.moveTo(xe, f.y + r * 13); ctx.lineTo(xe, f.y + f.h); ctx.stroke();
+    const lx0 = xe + 3 + tw > f.x + f.w ? xe - 3 - tw : xe + 3;   // flip left at the pen end
+    later.push([txt, lx0, f.y + 1 + r * 13, tw, C.dim]);
+  }
+
+  // Traces. Clip to the paper: off-scale values (cold trays) run along the bottom edge.
+  ctx.save(); ctx.beginPath(); ctx.rect(f.x, f.y - 1, f.w + 1, f.h + 2); ctx.clip();
+  for (let k = 0; k < 8; k++) {
+    ctx.beginPath();
+    let first = true;
+    for (const b of buf) {
+      if (b.t < s.t - WINDOW_S - SAMPLE_S) continue;
+      const xx = X(b.t), yy = Y(Math.max(T_LO - 1, b.v[k]));
+      first ? ctx.moveTo(xx, yy) : ctx.lineTo(xx, yy); first = false;
+    }
+    if (k === 7) { ctx.lineWidth = 2; ctx.strokeStyle = C.ink; }
+    else if (k === 0) { ctx.lineWidth = 1; ctx.strokeStyle = INK(.75); ctx.setLineDash([5, 3]); }
+    else { ctx.lineWidth = 1; ctx.strokeStyle = INK(0.38 + k * 0.07); }
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+  ctx.restore();
+  ctx.textAlign = "left"; ctx.textBaseline = "top";
+  for (const [txt, x, y, tw, col] of later) {
+    ctx.fillStyle = C.bg; ctx.fillRect(x - 2, y, tw + 4, 12);
+    ctx.fillStyle = col; ctx.fillText(txt, x, y + 1);
+  }
+
+  // Pen heads + right-gutter labels, pushed apart so they never overlap.
+  const last = buf[buf.length - 1]; if (!last) return;
+  const lab = TAGS.map((tag, k) => ({ k, tag, v: last.v[k], y: Y(Math.min(T_HI, Math.max(T_LO, last.v[k]))) }));
+  lab.sort((a, b) => a.y - b.y);
+  const gap = 12.5, lx = f.x + f.w + 34;
+  for (let i = 1; i < lab.length; i++) lab[i].ly = Math.max(lab[i].y, (lab[i - 1].ly !== undefined ? lab[i - 1].ly : lab[i - 1].y) + gap);
+  lab[0].ly = lab[0].y;
+  const over = lab[lab.length - 1].ly - (f.y + f.h);
+  if (over > 0) for (const l of lab) l.ly -= over;
+  for (let i = lab.length - 2; i >= 0; i--) lab[i].ly = Math.min(lab[i].ly, lab[i + 1].ly - gap);
+  ctx.textBaseline = "middle"; ctx.textAlign = "left";
+  for (const l of lab) {
+    const xh = f.x + f.w;
+    ctx.strokeStyle = C.line; ctx.lineWidth = 1; ctx.beginPath();
+    ctx.moveTo(xh + 2, l.y); ctx.lineTo(xh + 26, l.y); ctx.lineTo(lx - 3, l.ly); ctx.stroke();
+    ctx.fillStyle = l.k === 7 ? (alm ? C.signal : C.ink) : C.dim;
+    const off = l.v < T_LO;
+    ctx.fillText(gut > 90 ? l.tag + " " + (off ? "<" + T_LO : l.v.toFixed(1)) : l.tag.slice(3), lx, l.ly);
+    ctx.fillStyle = C.ink; ctx.fillRect(xh - 1.5, l.y - 1.5, 3, 3);
+  }
+}
+
+/* ===== A3 column schematic ================================================= */
+function drawCol(S, s) {
+  const { ctx, w, h } = S;
+  ctx.clearRect(0, 0, w, h);
+  ctx.font = FONT; ctx.lineWidth = 1;
+  const cw = Math.min(56, w * 0.18), cx = Math.round(Math.max(76, w * 0.28)), top = 76, bot = h - 104;
+  const shell = { x: cx - cw / 2, y: top, w: cw, h: bot - top };
+  const t6 = top + 70, t1 = bot - 18;                                   // tray 6 (top) and tray 1 (bottom)
+  const trayY = (i) => t1 - i / (NTRAY - 1) * (t1 - t6);                // i = 0 bottom tray
+
+  // Shell, condenser E-101 (top right), reflux and distillate lines, pot V-101 with heater.
+  ctx.strokeStyle = C.ink;
+  ctx.strokeRect(px(shell.x), px(shell.y), Math.round(shell.w), Math.round(shell.h));
+  const ex = Math.round(w - 62), ey = 8, cd = ex + 22, yR = top + 16, yD = top + 40;
+  ctx.strokeRect(px(ex), px(ey), 44, 22);
+  ctx.fillStyle = C.dim; ctx.textBaseline = "middle"; ctx.textAlign = "center";
+  ctx.fillText("E-101", ex + 22, ey + 11.5);
+  ctx.beginPath();
+  ctx.moveTo(px(cx), shell.y); ctx.lineTo(px(cx), px(ey + 11)); ctx.lineTo(ex, px(ey + 11));   // vapour up
+  ctx.moveTo(px(cd), ey + 22); ctx.lineTo(px(cd), px(yD));                                  // condensate down
+  ctx.moveTo(px(cd), px(yR)); ctx.lineTo(shell.x + shell.w, px(yR));                        // reflux in
+  ctx.moveTo(px(cd), px(yD)); ctx.lineTo(w - 6, px(yD));                                    // distillate out
+  ctx.stroke();
+  const arrow = (x, y, dir) => { ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - 6 * dir, y - 3); ctx.lineTo(x - 6 * dir, y + 3); ctx.fill(); };
+  ctx.fillStyle = C.ink; arrow(shell.x + shell.w, yR + 0.5, -1); arrow(w - 6, yD + 0.5, 1);
+  ctx.fillStyle = C.dim; ctx.textBaseline = "top"; ctx.textAlign = "right";
+  ctx.fillText("FV-101  D " + (s.phase === "DRAW" ? VRATE / (R_DRAW + 1) * 3600 : 0).toFixed(2) + " kmol/h", w - 6, yD + 8);
+  ctx.textBaseline = "bottom"; ctx.fillText("L", cd - 8, yR - 2);
+  // Valve on the distillate line: bow-tie, outline when open, filled when closed.
+  const vx = Math.round((cd + w - 6) / 2), vy = yD + 0.5;
+  ctx.beginPath(); ctx.moveTo(vx - 6, vy - 4); ctx.lineTo(vx + 6, vy + 4); ctx.lineTo(vx + 6, vy - 4); ctx.lineTo(vx - 6, vy + 4); ctx.closePath();
+  ctx.fillStyle = s.phase === "DRAW" ? C.bg : C.ink; ctx.fill(); ctx.strokeStyle = C.ink; ctx.stroke();
+
+  const potY = bot + 20, potH = 50, potW = cw + 36;
+  ctx.beginPath(); ctx.moveTo(px(cx), bot); ctx.lineTo(px(cx), potY); ctx.stroke();
+  ctx.strokeRect(px(cx - potW / 2), px(potY), Math.round(potW), potH);
+  const lvl = s.MB / CHARGE * 0.8;                                      // LI-101, 80 % at full charge
+  ctx.strokeStyle = C.dim; ctx.beginPath();
+  ctx.moveTo(cx - potW / 2 + 1, px(potY + potH - lvl * potH)); ctx.lineTo(cx + potW / 2 - 1, px(potY + potH - lvl * potH)); ctx.stroke();
+  ctx.strokeStyle = C.ink; ctx.beginPath();                              // heater coil
+  for (let i = 0; i <= 8; i++) { const xx = cx - potW / 2 + 8 + i * (potW - 16) / 8, yy = potY + potH - 8 + (i % 2 ? -5 : 0); i ? ctx.lineTo(xx, yy) : ctx.moveTo(xx, yy); }
+  ctx.stroke();
+  ctx.fillStyle = C.dim; ctx.textBaseline = "top"; ctx.textAlign = "left";
+  ctx.fillText("V-101", cx - potW / 2, potY + potH + 6);
+  ctx.fillText("JI-101 " + (s.phase === "END" ? "0.0" : Q_KW.toFixed(1)) + " kW", cx - potW / 2, potY + potH + 20);
+  ctx.textAlign = "right"; ctx.textBaseline = "bottom"; ctx.fillText("C-101", shell.x - 6, bot);
+
+  // Trays: solid when wet, dashed when dry. Inside the shell, a gauge bar (T_LO..T_HI).
+  const instr = (tagN, yy, T, wet, alarm, x0) => {
+    const bx = shell.x + shell.w + 34, r = 11;
+    ctx.strokeStyle = C.line; ctx.beginPath(); ctx.moveTo(x0, px(yy)); ctx.lineTo(bx - r, px(yy)); ctx.stroke();
+    ctx.strokeStyle = alarm ? C.signal : C.ink;                         // ISA instrument bubble
+    ctx.beginPath(); ctx.arc(bx, yy, r, 0, 2 * Math.PI); ctx.moveTo(bx - r, px(yy)); ctx.lineTo(bx + r, px(yy)); ctx.stroke();
+    ctx.fillStyle = alarm ? C.signal : C.ink; ctx.textAlign = "center"; ctx.font = '8px "IBM Plex Mono", monospace';
+    ctx.textBaseline = "alphabetic"; ctx.fillText("TI", bx, yy - 2.5);
+    ctx.textBaseline = "top"; ctx.fillText(String(tagN), bx, yy + 2);
+    ctx.font = FONT; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    ctx.fillStyle = alarm ? C.signal : (wet ? C.ink : C.dim);
+    ctx.fillText(fmtK(T), bx + r + 8, yy);
+    ctx.fillStyle = C.dim; ctx.fillText("K", bx + r + 8 + ctx.measureText("000.00 ").width, yy);
+  };
+  for (let i = 0; i < NTRAY; i++) {
+    const yy = trayY(i), wet = s.phase !== "END" && i < s.nw;
+    ctx.strokeStyle = wet ? C.ink : C.dim; ctx.setLineDash(wet ? [] : [3, 3]);
+    ctx.beginPath(); ctx.moveTo(shell.x, px(yy)); ctx.lineTo(shell.x + shell.w * 0.78, px(yy));
+    ctx.lineTo(shell.x + shell.w * 0.78, px(yy - 7)); ctx.stroke(); ctx.setLineDash([]);       // tray + weir
+    const T = s.sens[i + 1], fr = Math.max(0, Math.min(1, (T - T_LO) / (T_HI - T_LO)));
+    if (fr > 0) { ctx.fillStyle = INK(.55); ctx.fillRect(shell.x + 4, yy + 4, (shell.w - 8) * fr, 3); }
+    ctx.fillStyle = C.dim; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    ctx.fillText(String(i + 1), shell.x - 6, yy);
+    instr(102 + i, yy, T, wet, false, shell.x + shell.w);
+  }
+  instr(108, ey + 38, s.sens[7], s.phase === "REFLUX" || s.phase === "DRAW", s.alarm && s.phase === "DRAW", cx);
+  instr(101, potY + potH / 2, s.sens[0], s.phase !== "HEAT" && s.phase !== "END", false, cx + potW / 2);
+}
+
+/* ===== B1 Txy diagram ====================================================== */
+const TX_LO = 350, TX_HI = 374;
+let fitStat = "";
+(function residuals() {
+  let st = 0, sy = 0;
+  for (const p of VLE) { const m = eq(p[0]); st += Math.pow(p[2] + K0 - m.T, 2); sy += Math.pow(p[1] - m.y, 2); }
+  fitStat = "RMS ΔT " + Math.sqrt(st / VLE.length).toFixed(2) + " K, Δy " + Math.sqrt(sy / VLE.length).toFixed(4) + ".";
+})();
+function drawTxy(S, s) {
+  const { ctx, w, h } = S;
+  ctx.clearRect(0, 0, w, h);
+  ctx.font = FONT; ctx.lineWidth = 1;
+  const f = { x: 48, y: 16, w: w - 48 - 14, h: h - 16 - 46 };
+  const X = (x) => f.x + x * f.w, Y = (T) => f.y + (TX_HI - T) / (TX_HI - TX_LO) * f.h;
+
+  ctx.strokeStyle = C.rule; ctx.beginPath();
+  for (let i = 1; i < 10; i++) { ctx.moveTo(px(X(i / 10)), f.y); ctx.lineTo(px(X(i / 10)), f.y + f.h); }
+  for (let T = 352; T < TX_HI; T += 2) { ctx.moveTo(f.x, px(Y(T))); ctx.lineTo(f.x + f.w, px(Y(T))); }
+  ctx.stroke();
+  ctx.strokeStyle = C.dim; ctx.strokeRect(px(f.x), px(f.y), Math.round(f.w), Math.round(f.h));
+  ctx.fillStyle = C.dim; ctx.textAlign = "center"; ctx.textBaseline = "top";
+  for (let i = 0; i <= 10; i += 2) ctx.fillText((i / 10).toFixed(1), X(i / 10), f.y + f.h + 6);
+  ctx.textAlign = "right"; ctx.fillText("x₁, y₁ / mol mol⁻¹", f.x + f.w, f.y + f.h + 22);
+  ctx.textBaseline = "middle";
+  for (let T = 352; T <= TX_HI; T += 4) ctx.fillText(String(T), f.x - 6, Y(T));
+  ctx.textAlign = "left"; ctx.textBaseline = "top"; ctx.fillText("T / K", f.x - 40, f.y + f.h + 22);
+
+  // Model curves (fit): bubble solid, dew dashed. Thin: the data are the subject, not the model.
+  ctx.save(); ctx.beginPath(); ctx.rect(f.x, f.y, f.w, f.h); ctx.clip();
+  ctx.strokeStyle = INK(.6); ctx.lineWidth = 1;
+  for (const key of ["x", "y"]) {
+    ctx.beginPath();
+    for (let i = 0; i <= NT; i += 4) {
+      const xx = X(key === "x" ? i / NT : TAB_Y[i]), yy = Y(TAB_T[i]);
+      i ? ctx.lineTo(xx, yy) : ctx.moveTo(xx, yy);
+    }
+    if (key === "y") ctx.setLineDash([4, 3]);
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+
+  // Live column state: stage points on the bubble curve, head tie-line.
+  const live = s.phase === "REFLUX" || s.phase === "DRAW" || s.phase === "FRONT";
+  if (live) {
+    ctx.strokeStyle = C.ink; ctx.fillStyle = C.ink;
+    const pts = [s.xB]; for (let i = 0; i < s.nw; i++) pts.push(s.x[i]);
+    for (let i = 0; i < pts.length; i++) {
+      const e = eq(pts[i]), xx = X(pts[i]), yy = Y(e.T);
+      ctx.beginPath(); ctx.moveTo(px(xx), yy - 5); ctx.lineTo(px(xx), yy + 5); ctx.stroke();
+    }
+    if (s.nw) {
+      const top = s.x[s.nw - 1], e = eq(top), yy = px(Y(e.T));
+      ctx.beginPath(); ctx.moveTo(X(top), yy); ctx.lineTo(X(e.y), yy); ctx.stroke();
+      ctx.strokeRect(X(e.y) - 2.5, yy - 3, 5, 5);
+      // Label at the left axis, under its dotted leader: below the bubble curve on the left is the
+      // subcooled-liquid region, which holds no data points, so the label never covers one.
+      ctx.fillStyle = C.ink; ctx.textBaseline = "top"; ctx.textAlign = "left";
+      ctx.fillText("TRAY " + s.nw + "  " + fmtK(e.T) + " K", f.x + 6, yy + 4);
+      ctx.setLineDash([1, 3]); ctx.beginPath(); ctx.moveTo(f.x, yy); ctx.lineTo(X(top), yy); ctx.stroke(); ctx.setLineDash([]);
+    }
+    const eb = eq(s.xB);
+    ctx.textAlign = "left"; ctx.textBaseline = "middle"; ctx.fillStyle = C.ink;
+    ctx.fillText("xB " + s.xB.toFixed(3), X(s.xB) + 7, Math.max(f.y + 9, Y(eb.T) - 9));   // clamp: pot near 373 K
+  }
+  ctx.restore();
+
+  // Experimental points: liquid = filled square, vapour = open square. 4 px, no smoothing.
+  for (const p of VLE.slice(0, -1)) {
+    const yy = Y(p[2] + K0);
+    ctx.fillStyle = C.ink; ctx.fillRect(Math.round(X(p[0])) - 2, Math.round(yy) - 2, 4, 4);
+    ctx.strokeStyle = C.ink; ctx.strokeRect(Math.round(X(p[1])) - 2.5, Math.round(yy) - 2.5, 5, 5);
+  }
+  // Measured azeotrope: the accent.
+  const az = VLE[VLE.length - 1], ax = X(az[0]), ay = Y(az[2] + K0);
+  ctx.fillStyle = C.signal; ctx.fillRect(Math.round(ax) - 4, Math.round(ay) - 4, 8, 8);
+  const ly = ay - Math.min(110, f.h * 0.3);
+  ctx.strokeStyle = C.signal; ctx.beginPath(); ctx.moveTo(px(ax), ay - 6); ctx.lineTo(px(ax), ly); ctx.stroke();
+  ctx.fillStyle = C.signal; ctx.textAlign = "right"; ctx.textBaseline = "bottom";
+  ctx.fillText("x = y = " + az[0].toFixed(3), ax + 4, ly - 16);
+  ctx.fillText((az[2] + K0).toFixed(2) + " K  (exp.)", ax + 4, ly - 3);
+
+  // Key.
+  const kx = f.x + f.w - 166, ky = f.y + 12;
+  ctx.textAlign = "left"; ctx.fillStyle = C.dim;
+  ctx.fillStyle = C.ink; ctx.fillRect(kx, ky - 2, 4, 4); ctx.strokeRect(kx + 7.5, ky - 2.5, 5, 5);
+  ctx.fillStyle = C.dim; ctx.fillText("x, y exp. (n = 15)", kx + 20, ky);
+  ctx.strokeStyle = INK(.6); ctx.beginPath(); ctx.moveTo(kx, ky + 15); ctx.lineTo(kx + 13, ky + 15); ctx.stroke();
+  ctx.fillText("Wilson fit", kx + 20, ky + 15);
+  ctx.strokeStyle = C.ink; ctx.beginPath(); ctx.moveTo(px(kx + 6), ky + 25); ctx.lineTo(px(kx + 6), ky + 35); ctx.stroke();
+  ctx.fillText("stage state", kx + 20, ky + 30);
+}
+
+/* ===== B2 readout and C2 events (DOM, 1 Hz) ================================ */
+const ROWS = [
+  ["TI-101", "Still pot", "K"], ["TI-102", "Tray 1", "K"], ["TI-103", "Tray 2", "K"], ["TI-104", "Tray 3", "K"],
+  ["TI-105", "Tray 4", "K"], ["TI-106", "Tray 5", "K"], ["TI-107", "Tray 6", "K"], ["TI-108", "Vapour head", "K"],
+  ["PI-101", "Head press.", "kPa"], ["LI-101", "Pot level", "%"], ["FFIC-101", "Reflux ratio", "–"], ["FQI-101", "Distillate", "kmol"], ["JI-101", "Heater", "kW"]
+];
+const tbody = document.getElementById("read");
+const cells = ROWS.map((r) => {
+  const tr = document.createElement("tr");
+  tr.innerHTML = "<td>" + r[0] + '</td><td class="d">' + r[1] + '</td><td class="v"></td><td class="u">' + r[2] + '</td><td class="s"></td>';
+  tbody.appendChild(tr);
+  return { tr, v: tr.children[2], s: tr.children[4] };
+});
+function updateRead(s) {
+  for (let i = 0; i < 8; i++) {
+    const T = s.sens[i] + noise(0.02);
+    cells[i].v.textContent = fmtK(T);
+    const al = i === 7 && s.alarm && s.phase === "DRAW";
+    cells[i].tr.className = al ? "al" : "";
+    cells[i].s.textContent = al ? "HI" : (s.sens[i] < T_LO ? "LO" : "");
+  }
+  cells[8].v.textContent = (101.325 + (s.phase === "HEAT" || s.phase === "END" ? 0 : 0.04) + noise(0.01)).toFixed(2);
+  cells[9].v.textContent = (s.MB / CHARGE * 80).toFixed(1);
+  cells[10].v.textContent = s.phase === "DRAW" ? s.R.toFixed(1) : "∞";
+  cells[10].s.textContent = s.phase === "DRAW" ? "" : (s.phase === "HEAT" || s.phase === "END" ? "" : "TR");
+  cells[11].v.textContent = s.D.toFixed(3);
+  cells[11].s.textContent = s.phase === "DRAW" ? (s.cut === 1 ? "CUT1" : "SLOP") : "";
+  cells[12].v.textContent = s.phase === "END" ? "0.0" : Q_KW.toFixed(1);
+}
+const logEl = document.getElementById("log");
+let logKey = "";
+function utcAt(ms) { return new Date(ms).toISOString().slice(11, 19) + "Z"; }
+function updateLog(s, nowMs) {
+  const key = s.events.length + ":" + (s.events.length ? s.events[s.events.length - 1].t : 0);
+  if (key === logKey) return; logKey = key;
+  const n = window.innerWidth < 720 ? 6 : 8;
+  logEl.innerHTML = "";
+  for (const e of s.events.slice(-n).reverse()) {
+    const li = document.createElement("li");
+    if (e.al) li.className = "al";
+    li.innerHTML = utcAt(nowMs - (s.t - e.t) / SPEED * 1000) + "  <b></b>";
+    li.lastChild.textContent = e.msg;
+    logEl.appendChild(li);
+  }
+}
+const utcEl = document.getElementById("utc");
+const STEP = { HEAT: "HEAT-UP", FRONT: "START-UP", REFLUX: "TOT. REFLUX", DRAW: "DRAW", END: "COOL" };
+function updateHead(s) {
+  document.getElementById("h-batch").textContent = String(s.batch).padStart(4, "0");
+  document.getElementById("h-step").textContent = STEP[s.phase];
+  const a = document.getElementById("h-alm"), on = s.alarm && s.phase === "DRAW";
+  a.textContent = on ? "1 TAH-108" : "0"; a.className = on ? "on" : "";
+}
+function updateClock() { utcEl.textContent = new Date().toISOString().slice(0, 19).replace("T", " ") + "Z"; }
+
+/* ===== Boot ================================================================ */
+if (CONCEPT_MARKS) {
+  for (const el of document.querySelectorAll(".sim")) el.hidden = false;
+  document.getElementById("note-sim").hidden = false;
+}
+document.getElementById("fitstat").textContent = fitStat;
+
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const sim = newSim();
+advance(sim, reduce ? FROZEN_S : START_S);     // pre-compute history: the recorder is never blank
+const surfaces = [["cv-trend", drawTrend], ["cv-col", drawCol], ["cv-txy", drawTxy]].map(([id, fn]) => {
+  const S = surface(id); S.draw = () => fn(S, sim); return S;
+});
+function drawAll() { for (const S of surfaces) if (S.vis && S.w > 0) S.draw(); }
+function refreshText() { updateClock(); updateHead(sim); updateRead(sim); updateLog(sim, Date.now()); }
+
+// Off-screen canvases are not redrawn.
+if ("IntersectionObserver" in window) {
+  const io = new IntersectionObserver((es) => { for (const e of es) { const S = surfaces.find((q) => q.cv === e.target); S.vis = e.isIntersecting; } });
+  for (const S of surfaces) io.observe(S.cv);
+}
+const ro = new ResizeObserver((es) => {
+  for (const e of es) { const S = surfaces.find((q) => q.cv === e.target); S.fit(); S.draw(); }
+});
+for (const S of surfaces) { S.fit(); S.draw(); ro.observe(S.cv); }
+refreshText();
+if (document.fonts) document.fonts.ready.then(() => { for (const S of surfaces) S.draw(); });
+
+if (reduce) {
+  setInterval(updateClock, 1000);              // text only; the plant state stays frozen
+} else {
+  let last = performance.now(), lastDraw = 0, lastText = 0;
+  const tick = (now) => {
+    const dt = Math.min(0.1, (now - last) / 1000); last = now;   // clamp: no jump after a hidden tab
+    advance(sim, dt * SPEED);
+    if (now - lastDraw > 32) { lastDraw = now; drawAll(); }      // <= ~30 fps is plenty for a recorder
+    if (now - lastText > 1000) { lastText = now; refreshText(); } // instrument cadence: 1 Hz
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>
